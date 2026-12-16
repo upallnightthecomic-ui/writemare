@@ -65350,6 +65350,9 @@ if($('charFilterSelect')) $('charFilterSelect').addEventListener('change', e=>{
   document.getElementById('themeToggleBtn')?.addEventListener('click', toggleTheme);
   function isTypingTarget(el){
     if(!el || el === document.body) return false;
+    // Script lines use WRITEMARE snapshots, not the browser's native text undo stack.
+    if(el.classList && el.classList.contains('script-el')) return false;
+    if(el.closest && el.closest('.script-el')) return false;
     const tag = (el.tagName || '').toLowerCase();
     if(tag === 'input' || tag === 'textarea' || tag === 'select') return true;
     if(el.isContentEditable) return true;
@@ -65460,6 +65463,9 @@ if($('charFilterSelect')) $('charFilterSelect').addEventListener('change', e=>{
     }
     // Ctrl/Cmd+Z — smart undo (script typing, card moves, structure, …)
     if(key === 'z' && !e.shiftKey){
+      if(isTypingTarget(e.target)){
+        return; // Native undo in inputs, textareas, and non-script editors
+      }
       e.preventDefault();
       if(typeof undoSmart === 'function') undoSmart();
       else if(typeof undoStructure === 'function') undoStructure();
@@ -65467,6 +65473,9 @@ if($('charFilterSelect')) $('charFilterSelect').addEventListener('change', e=>{
     }
     // Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y — smart redo
     if((key === 'y' && !e.shiftKey) || (key === 'z' && e.shiftKey)){
+      if(isTypingTarget(e.target)){
+        return; // Native redo in inputs, textareas, and non-script editors
+      }
       e.preventDefault();
       if(typeof redoSmart === 'function') redoSmart();
       return;
