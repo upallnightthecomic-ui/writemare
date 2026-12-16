@@ -65405,9 +65405,7 @@ if($('charFilterSelect')) $('charFilterSelect').addEventListener('change', e=>{
     // Ctrl/Cmd+A — entire script document only (never app chrome / side panels)
     if(key === 'a'){
       const t = e.target;
-      if(t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.tagName === 'SELECT')){
-        return; // browser selects field value only
-      }
+      if(isTypingTarget(t)) return; // browser selects the field/editor value only
       const inScript = t && t.closest && t.closest('#scriptPage, #scriptScrollCol, .script-el, #view-script');
       const scriptActive = !!(document.getElementById('view-script') && document.getElementById('view-script').classList.contains('active'));
       if(inScript || (scriptActive && t && t.closest && t.closest('#mainScroll') && !t.closest('#view-outline, #view-corkboard, #view-notes, #view-shotlist, #view-breakdown, #view-schedule, header, nav.tabs'))){
