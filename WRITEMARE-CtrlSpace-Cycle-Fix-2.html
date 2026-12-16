@@ -56350,6 +56350,7 @@ function isStrayPageNumberLine(s){
         }catch(e0){}
       }
     }catch(e){}
+    const sourceForCompare=pasteText;
     try{
       if(typeof preprocessPasteScreenplayText === 'function') pasteText = preprocessPasteScreenplayText(pasteText);
     }catch(e){}
@@ -56389,6 +56390,20 @@ function isStrayPageNumberLine(s){
     }
     try{ showToast('PDF extract was messy — importing via paste-style PDF cleanup'); }catch(e){}
     await handleScriptImport(parsedDoc, 'PDF');
+    if(!state||!state.script||state.script.elements!==parsedDoc.elements)return;
+    try{
+      const importedText=((state&&state.script&&state.script.elements)||[])
+        .filter(el=>el&&el.type!=='page_break').map(el=>String(el.text||'')).join('\n');
+      const fidelity=window.WRITEMARE_PDF_GEOMETRY.compareText(sourceForCompare,importedText);
+      window.__wmPdfPasteFidelity=fidelity;
+      const wordTolerance=Math.max(3,Math.ceil(fidelity.source.words*.02));
+      if(!fidelity.charactersMatch||Math.abs(fidelity.wordDelta)>wordTolerance){
+        showToast('PDF paste cleanup changed text counts — compare the imported script with the PDF before editing.');
+        console.warn('WRITEMARE PDF paste fidelity check',fidelity);
+      }
+    }catch(err){
+      console.warn('WRITEMARE PDF paste fidelity check failed',err);
+    }
   }
 
 
@@ -56401,6 +56416,36 @@ function isStrayPageNumberLine(s){
     if(!a.length)return fallback;
     const s=a.filter(Number.isFinite).sort((x,y)=>x-y);
     return s.length?s[Math.floor(s.length/2)]:fallback;
+  }
+  function textStats(value){
+    const text=String(value==null?'':value);
+    const words=text.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)||[];
+    return {
+      characters:Array.from(text).filter(ch=>!/\s/u.test(ch)).length,
+      words:words.length,
+      spaces:(text.match(/\s/g)||[]).length,
+      lines:text?text.split(/\r\n|\r|\n/).length:0
+    };
+  }
+  function compareText(source,output){
+    const before=textStats(source),after=textStats(output);
+    const sourceCompact=String(source==null?'':source).replace(/\s/g,'');
+    const importedCompact=String(output==null?'':output).replace(/\s/g,'');
+    let firstCharacterDifference=-1;
+    const sharedLength=Math.min(sourceCompact.length,importedCompact.length);
+    for(let i=0;i<sharedLength;i++){
+      if(sourceCompact[i]!==importedCompact[i]){firstCharacterDifference=i;break;}
+    }
+    if(firstCharacterDifference<0&&sourceCompact.length!==importedCompact.length)firstCharacterDifference=sharedLength;
+    return {
+      source:before,imported:after,
+      characterDelta:after.characters-before.characters,
+      charactersMatch:sourceCompact===importedCompact,
+      firstCharacterDifference,
+      wordDelta:after.words-before.words,
+      spaceDelta:after.spaces-before.spaces,
+      characterCoverage:before.characters?Math.max(0,Math.min(1,after.characters/before.characters)):1
+    };
   }
   function isScene(s){return /^(?:\d+[A-Z]?\s+)?(?:INT\.|EXT\.|EST\.|I\/E\.|E\/I\.|INT\/?EXT\.|EXT\/?INT\.)\s*/i.test(s);}
   function isTransition(s){return /^(?:(?:SMASH|MATCH|JUMP|HARD|TIME)\s+)?CUT TO:|^(?:FADE (?:IN|OUT|TO)|DISSOLVE TO:|WIPE TO:|BACK TO:|THE END)\b/i.test(s);}
@@ -56483,7 +56528,7 @@ function isStrayPageNumberLine(s){
   }
   function build(pages,options){
     options=options||{};
-    const elements=[], issues=[];
+    const elements=[], issues=[],pageMetrics=[],sourceGeometry=[];
     let removed=0, pageCount=0, dualCount=0, unclearCount=0, lineCount=0;
     const prepared=pages.map(readPdfPage);
     // Determine the main body indent across the WHOLE document, so a page
@@ -56515,9 +56560,15 @@ function isStrayPageNumberLine(s){
       // A source-page break is an explicit boundary, even when the previous
       // paragraph is continuing, so the original PDF page count is traceable.
       if(p>0){elements.push({id:'e_pdf_break_'+num,type:'page_break',text:''});lastElement=null;}
+      const pageElementStart=elements.length;
       const lines=pg.lines, localAnchors=lines.filter(l=>isScene(l.text)).map(l=>l.x);
       const base=localAnchors.length?median(localAnchors,docBase):docBase;
-      if(!lines.length){issues.push({page:num,kind:'empty-page',message:'No selectable text on this page; a scan may require OCR.'});continue;}
+      if(!lines.length){
+        issues.push({page:num,kind:'empty-page',message:'No selectable text on this page; a scan may require OCR.'});
+        pageMetrics.push({page:num,sourceLines:0,importedElements:0,sourceCharacters:0,importedCharacters:0,characterDelta:0,sourceWords:0,importedWords:0,wordDelta:0,sourceSpaces:0,importedSpaces:0,spaceDelta:0,medianIndent:0});
+        sourceGeometry.push({page:num,width:pg.width,height:pg.height,lines:[]});
+        continue;
+      }
       let prevY=null, current=carryRole;
       const pitchSamples=[];
       for(let i=1;i<lines.length;i++){
@@ -56547,7 +56598,7 @@ function isStrayPageNumberLine(s){
           dualStarts.set(i,{leftX:lx,rightX:rx,left:lt,right:rt});
         }
       }
-      const consumed=new Set();
+      const consumed=new Set(),lineRoles=new Map();
       for(let i=0;i<lines.length;i++){
         if(consumed.has(i))continue;
         if(dualStarts.has(i)){
@@ -56570,6 +56621,8 @@ function isStrayPageNumberLine(s){
             if(R.length)rightRows.push({text:R.map(r=>r.text).join(' ').trim(),x:R[0].x,y:l.y});
           }
           if(leftRows.length&&rightRows.length){
+            for(const j of span)lineRoles.set(j,{role:'dual-dialogue',confidence:'medium'});
+            lineCount+=span.length;
             for(let side=0;side<2;side++){
               const rows=side?rightRows:leftRows;
               for(let k=0;k<rows.length;k++){
@@ -56594,7 +56647,7 @@ function isStrayPageNumberLine(s){
         const next=lines[i+1];
         const gap=prevY==null?0:line.y-prevY;
         const newParagraph=prevY!=null&&gap>pitch*1.56;
-        let role='action';
+        let role='action',confidentCue=false;
         if(isScene(t))role='scene_heading';
         else if(isTransition(t) && (line.x>base+135||/^(FADE IN|FADE OUT|THE END)/i.test(t)))role='transition';
         else if(isParen(t) && current==='dialogue' && line.x>base+45)role='parenthetical';
@@ -56607,6 +56660,7 @@ function isStrayPageNumberLine(s){
           const cueAtPageEdge=!next&&line.y>pg.height*.72&&cueOffset>=88&&cueOffset<=245;
           if(isCue(t)&&cueOffset>=88&&cueOffset<=245&&((nearFollowing&&followsSpeech)||cueAtPageEdge)){
             role='character';
+            confidentCue=followsSpeech;
             if(cueAtPageEdge){
               issues.push({page:num,kind:'page-end-cue',message:'Speaker cue ends page; verify speech continues on next page.',sample:t.slice(0,90)});
               unclearCount++;
@@ -56627,9 +56681,54 @@ function isStrayPageNumberLine(s){
           // original text but surface ambiguity for writer review.
           issues.push({page:num,kind:'speech-gap',message:'Unusual gap inside dialogue; check element boundaries.',sample:t.slice(0,90)});
         }
+        let confidence='medium';
+        if(role==='scene_heading'||role==='transition')confidence='high';
+        else if(role==='character'&&confidentCue)confidence='high';
+        else if(role==='parenthetical'&&(current==='character'||current==='dialogue'))confidence='high';
+        else if(role==='dialogue'&&(current==='character'||current==='parenthetical'))confidence='high';
+        else if(role==='action'&&isCue(t)&&line.x>base+80&&line.x<base+235)confidence='low';
+        lineRoles.set(i,{role,confidence});
         append(role,t,num,line.y,prevY,pitch,newParagraph);
         prevY=line.y;
         current=role;
+      }
+      const sourceText=lines.map(line=>line.text).join('\n');
+      const importedText=elements.slice(pageElementStart)
+        .filter(el=>el&&el.type!=='page_break').map(el=>String(el.text||'')).join('\n');
+      const fidelity=compareText(sourceText,importedText);
+      const indent=lines.map(line=>line.x-base);
+      const pageRecord={
+        page:num,width:pg.width,height:pg.height,baseIndent:base,
+        lines:lines.map((line,index)=>{
+          const classified=lineRoles.get(index)||{role:'dual-dialogue',confidence:'low'};
+          return {
+            text:line.text,x:line.x,y:line.y,width:Math.max(0,line.end-line.x),
+            indent:line.x-base,characters:textStats(line.text).characters,
+            words:textStats(line.text).words,spaces:(line.text.match(/\s/g)||[]).length,
+            role:classified.role,confidence:classified.confidence
+          };
+        })
+      };
+      sourceGeometry.push(pageRecord);
+      const lowConfidence=pageRecord.lines.filter(line=>line.confidence==='low').length;
+      pageMetrics.push({
+        page:num,sourceLines:lines.length,importedElements:elements.length-pageElementStart,
+        sourceCharacters:fidelity.source.characters,importedCharacters:fidelity.imported.characters,
+        characterDelta:fidelity.characterDelta,characterCoverage:fidelity.characterCoverage,
+        sourceWords:fidelity.source.words,importedWords:fidelity.imported.words,wordDelta:fidelity.wordDelta,
+        sourceSpaces:fidelity.source.spaces,importedSpaces:fidelity.imported.spaces,spaceDelta:fidelity.spaceDelta,
+        medianIndent:median(indent,0),lowConfidenceLines:lowConfidence
+      });
+      if(!fidelity.charactersMatch){
+        issues.push({page:num,kind:'text-fidelity',message:'Imported text differs from selectable source characters; compare this page before editing.',
+          sample:'source '+fidelity.source.characters+', imported '+fidelity.imported.characters+
+            (fidelity.firstCharacterDifference>=0?' · first difference at character '+(fidelity.firstCharacterDifference+1):'')});
+        unclearCount++;
+      }
+      if(Math.abs(fidelity.wordDelta)>Math.max(3,Math.ceil(fidelity.source.words*.02))){
+        issues.push({page:num,kind:'word-spacing',message:'Word count changed during reconstruction; inspect spacing and line joins on this page.',
+          sample:'source '+fidelity.source.words+', imported '+fidelity.imported.words});
+        unclearCount++;
       }
       // A speech can continue past a forced PDF page break. The next page
       // inherits the role but not the previous text node; no content is merged
@@ -56661,14 +56760,22 @@ function isStrayPageNumberLine(s){
         }
       }
     }
+    try{window.__wmPdfSourceGeometry=sourceGeometry;}catch(e){}
     return {title:'',author:'',basedOn:'',draftDate:'',contact:'',elements,
       diagnostics:{version:'0.3',pages:pageCount,lines:lineCount,elements:elements.length,
         dualDialoguePairs:dualCount,removedMarginMarks:removed,needsReview:unclearCount,issues:issues.slice(0,150),
+        pageMetrics,
         warning:'PDF reconstruction is approximate. Check original page images, ambiguous cues and line wrapping.'}};
   }
   function summary(d){
     if(!d)return 'No PDF geometry import recorded.';
-    return d.pages+' source pages · '+d.elements+' elements · '+d.dualDialoguePairs+' dual pairs · '+d.needsReview+' potential ambiguities';
+    const metrics=d.pageMetrics||[];
+    const sourceChars=metrics.reduce((n,p)=>n+(p.sourceCharacters||0),0);
+    const importedChars=metrics.reduce((n,p)=>n+(p.importedCharacters||0),0);
+    const sourceWords=metrics.reduce((n,p)=>n+(p.sourceWords||0),0);
+    const importedWords=metrics.reduce((n,p)=>n+(p.importedWords||0),0);
+    return d.pages+' source pages · '+d.elements+' elements · '+d.dualDialoguePairs+' dual pairs · '+
+      sourceChars+'/'+importedChars+' characters · '+sourceWords+'/'+importedWords+' words · '+d.needsReview+' items to review';
   }
   function renderDiagnostics(root,diag){
     if(!root)return;
@@ -56678,7 +56785,8 @@ function isStrayPageNumberLine(s){
     if(!el){
       el=document.createElement('section');el.id='wmai-pdf-import';el.className='wmai-panel';
       el.innerHTML='<h2>PDF Import Diagnostics</h2><p class="wmai-sub">Local source-page reconstruction; verify ambiguous classifications against the original PDF.</p>'+
-        '<p id="wmai-pdf-summary"></p><ul id="wmai-pdf-issues" class="wmai-results"></ul>'+
+        '<p id="wmai-pdf-summary"></p><p id="wmai-pdf-fidelity" class="wmai-sub"></p><ul id="wmai-pdf-issues" class="wmai-results"></ul>'+
+        '<details id="wmai-pdf-pages"><summary>Per-page fidelity and layout</summary><ul id="wmai-pdf-page-metrics" class="wmai-results"></ul></details>'+
         '<div class="wmai-actions"><button type="button" class="wmai-button" id="wmai-pdf-report">Copy diagnostic report</button> '+
         '<button type="button" class="wmai-button" id="wmai-pdf-repair">Compare &amp; repair PDF</button></div>'+
         '<p class="wmai-status" id="wmai-pdf-copy-status"></p>';
@@ -56689,13 +56797,34 @@ function isStrayPageNumberLine(s){
       el.querySelector('#wmai-pdf-report').addEventListener('click',async function(){
         // Diagnostic text is local; copying does not send it to an AI service.
         const report='WRITEMARE PDF import diagnostic report\n'+summary(window.__wmPdfImportDiagnostics)+'\n'+
+          (window.__wmPdfImportDiagnostics.pageMetrics||[]).map(p=>'Page '+p.page+': '+p.sourceCharacters+' source chars / '+p.importedCharacters+' imported, '+p.sourceWords+' source words / '+p.importedWords+' imported, '+p.sourceSpaces+' source spaces / '+p.importedSpaces+' imported, indent '+p.medianIndent.toFixed(1)+'pt, '+p.lowConfidenceLines+' low-confidence lines').join('\n')+'\n'+
           (window.__wmPdfImportDiagnostics.issues||[]).map(i=>'Page '+i.page+': '+i.message+(i.sample?' ['+i.sample+']':'')).join('\n');
         try{await navigator.clipboard.writeText(report);document.getElementById('wmai-pdf-copy-status').textContent='Copied. You decide whether to share it.';}
         catch(e){document.getElementById('wmai-pdf-copy-status').textContent='Clipboard unavailable; select and copy from the diagnostic list.';}
       });
     }
-    const p=el.querySelector('#wmai-pdf-summary'),list=el.querySelector('#wmai-pdf-issues');
+    const p=el.querySelector('#wmai-pdf-summary'),fidelity=el.querySelector('#wmai-pdf-fidelity'),list=el.querySelector('#wmai-pdf-issues');
     p.textContent=summary(diag);list.replaceChildren();
+    const metrics=diag.pageMetrics||[];
+    const lowPages=metrics.filter(page=>page.lowConfidenceLines>0).length;
+    if(fidelity)fidelity.textContent=metrics.length
+      ? 'Source/import counts are characters, words, and whitespace; '+lowPages+' page(s) contain low-confidence classifications. Line positions and text remain available locally for review.'
+      : '';
+    const pageList=el.querySelector('#wmai-pdf-page-metrics');
+    if(pageList){
+      pageList.replaceChildren();
+      metrics.forEach(page=>{
+        const li=document.createElement('li');
+        li.textContent='Page '+page.page+' — '+page.sourceLines+' visual lines; characters '+page.sourceCharacters+'/'+page.importedCharacters+
+          ' (Δ '+page.characterDelta+'); words '+page.sourceWords+'/'+page.importedWords+' (Δ '+page.wordDelta+
+          '); whitespace '+page.sourceSpaces+'/'+page.importedSpaces+'; median indent '+Number(page.medianIndent||0).toFixed(1)+
+          'pt; '+(page.lowConfidenceLines||0)+' low-confidence line(s).';
+        pageList.appendChild(li);
+      });
+      if(!metrics.length){
+        const li=document.createElement('li');li.textContent='No page-level geometry metrics are available.';pageList.appendChild(li);
+      }
+    }
     for(const issue of (diag.issues||[]).slice(0,60)){
       const li=document.createElement('li');
       li.textContent='Page '+issue.page+' — '+issue.message+(issue.sample?' “'+issue.sample+'”':'');
@@ -56703,7 +56832,7 @@ function isStrayPageNumberLine(s){
     }
     if(!list.children.length){const li=document.createElement('li');li.textContent='No flagged line classifications in this pass. Visual comparison is still required.';list.appendChild(li);}
   }
-  const api=Object.freeze({version:'0.3',readPdfPage,build,summary,renderDiagnostics});
+  const api=Object.freeze({version:'0.3',readPdfPage,build,summary,renderDiagnostics,textStats,compareText});
   window.WRITEMARE_PDF_GEOMETRY=api;
 })();
 
